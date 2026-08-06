@@ -2,9 +2,51 @@
 
 Rules for requesting third-party CDN images at the size and format actually rendered. Derived from a real incident where table-row logos drawn in a 32px box were downloading the 250px original — 1,980 KiB of images on a single route, because the code's list of available sizes was missing one entry that the CDN had all along.
 
+## Never let the browser do the downscaling
+
+`<img src="{original}">` inside a small box works. That is the problem: it looks right, so nobody checks it.
+
+What it actually costs, per image:
+
+- **Bytes on the wire.** Area scales quadratically, so a 250px source in a 64px box is ~15× the pixels you can display. On a throttled mobile connection this is the single largest category on an image-heavy route.
+- **Decode time and memory.** The browser decodes at the *source* resolution before scaling. A 400×400 PNG occupies ~640 KB of bitmap regardless of the 32px box it lands in, and that decode happens on the main thread.
+- **No visual benefit.** Downscaling in the browser does not look better than a correctly-sized source. Often it looks slightly worse, since CDN resizing usually applies a better filter than the compositor does.
+
+So the rule is not "prefer smaller images". It is: **an image rendered below its natural size means the wrong URL was requested.** Fix the URL, not the CSS.
+
+## Enumerate what the CDN offers before writing any code
+
+Do not infer the available sizes from the URLs your API happens to return, and do not trust a size list already sitting in the codebase — it was written against whatever the CDN offered at the time and is not revalidated.
+
+Take one real asset URL and probe it directly:
+
+```bash
+# Path-segment CDNs: substitute the segment
+for V in thumb small standard medium large original; do
+  URL="${BASE/\/large\//\/$V\/}"
+  echo "$V $(curl -s -o /tmp/p -w '%{http_code} %{size_download}' "$URL")"
+  # status alone is not enough — read the real dimensions back
+  sips -g pixelWidth -g pixelHeight /tmp/p 2>/dev/null | tail -2
+done
+
+# Query-param CDNs: probe the parameter space, including values you expect to fail
+for W in 24 32 48 64 96 128 256; do
+  echo "$W $(curl -s -o /dev/null -w '%{http_code} %{size_download}' "$BASE?width=$W")"
+done
+```
+
+Record three things per variant: **status, returned pixel dimensions, wire bytes.** Status alone lies in both directions — a CDN may `200` with the untouched original when it does not recognize a parameter, and may reject a size that a sibling asset accepts.
+
+Two gotchas that will make you draw the wrong conclusion:
+
+- **Probe with `GET`, never `HEAD`.** CDNs routinely answer `HEAD` with `403` or `404` for objects that serve fine over `GET`. A HEAD sweep will report variants missing that have existed for years.
+- **Test the oldest assets you can find, not only recent ones.** Variants introduced later are not always backfilled. If a size works for a record created last week, confirm it also works for one created years ago before relying on it.
+
+Write the resulting list into the code as data, with a comment saying the values were read from live responses and that adding one requires doing the same.
+
 ## The target size is display size × DPR, not display size
 
-A logo in a 32px box on a 2× screen needs **64** physical pixels. Compute the target from both, then pick a variant that covers it.
+A logo in a 32px box on a 2× screen needs **64** physical pixels. Compute the target from both, then pick the smallest variant that covers it.
 
 The failure this prevents is silent: request 32px worth of image, get a soft logo on every modern phone. The failure in the other direction is the expensive one — see below.
 
@@ -21,14 +63,6 @@ Cost: not 4× the pixels. (250/64)² ≈ 15×.
 ```
 
 **This is the bug to look for first.** Not "the CDN has no size that fits" but "the code doesn't know about a size the CDN has." Re-derive the list from live responses rather than trusting the constant that is already in the file.
-
-## Confirm variants with GET, never HEAD
-
-CDNs routinely answer `HEAD` with `403` or `404` for objects that exist and serve fine over `GET`. A HEAD probe will tell you a variant is missing when it is not, and you will conclude the CDN "doesn't support" a size it has offered for years.
-
-Probe with `GET`, check the status **and** the returned pixel dimensions — a CDN may 200 with the original when it does not recognize a size parameter.
-
-Verify against the oldest assets you can find, not only recent ones. Variants added later may not be backfilled for old uploads; that is a real risk, and the only way to know is to check.
 
 ## Smaller is not always better
 
